@@ -112,6 +112,15 @@ def stream_with_context(
             return Response(stream_with_context(generate()))
 
     .. versionadded:: 0.9
+
+    .. versionchanged:: 3.2
+        Flask's WSGI handling now keeps the request context available while
+        any streamed response body is iterated and runs the request teardown
+        once when iteration finishes, raises, or is closed on disconnect.
+        This wrapper remains useful for generators iterated outside the WSGI
+        response path and to ensure the wrapped iterator's ``close`` is called
+        exactly once. It no longer pushes an extra context nesting level, so
+        teardown cannot run twice or from a foreign context.
     """
     try:
         gen = iter(generator_or_function)  # type: ignore[arg-type]
@@ -123,29 +132,33 @@ def stream_with_context(
 
         return update_wrapper(decorator, generator_or_function)  # type: ignore[arg-type]
 
+    if _cv_app.get(None) is None:
+        raise RuntimeError(
+            "'stream_with_context' can only be used when a request"
+            " context is active, such as in a view function."
+        )
+
     def generator() -> t.Iterator[t.AnyStr]:
-        if (ctx := _cv_app.get(None)) is None:
-            raise RuntimeError(
-                "'stream_with_context' can only be used when a request"
-                " context is active, such as in a view function."
-            )
+        # Context visibility during iteration and the single teardown
+        # submission are owned by Flask's WSGI response lifecycle wrapper.
+        # This adapter only forwards chunks and ensures the wrapped iterator
+        # is closed exactly once, which runs generator ``finally`` blocks and
+        # releases user resources on completion or client disconnect.
+        try:
+            while True:
+                try:
+                    item = next(gen)
+                except StopIteration:
+                    break
 
-        with ctx:
-            yield None  # type: ignore[misc]
+                yield item
+        finally:
+            close = getattr(gen, "close", None)
 
-            try:
-                yield from gen
-            finally:
-                # Clean up in case the user wrapped a WSGI iterator.
-                if hasattr(gen, "close"):
-                    gen.close()
+            if callable(close):
+                close()
 
-    # Execute the generator to the sentinel value. This captures the current
-    # context and pushes it to preserve it. Further iteration will yield from
-    # the original iterator.
-    wrapped_g = generator()
-    next(wrapped_g)
-    return wrapped_g
+    return generator()
 
 
 def make_response(*args: t.Any) -> Response:

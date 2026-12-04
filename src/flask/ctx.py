@@ -19,6 +19,7 @@ if t.TYPE_CHECKING:
     from _typeshed.wsgi import WSGIEnvironment
 
     from .app import Flask
+    from .app import StreamLifecycleResult
     from .sessions import SessionMixin
     from .wrappers import Request
 
@@ -270,13 +271,21 @@ class AppContext:
 
     When the context is popped, it will evaluate all the teardown functions
     registered with :meth:`~flask.Flask.teardown_request` (if handling a
-    request) then :meth:`.Flask.teardown_appcontext`.
+    request) then :meth:`.Flask.teardown_appcontext`. The teardown sequence is
+    submitted at most once for a context instance, even if the context is
+    pushed and popped again by the interactive debugger or the test client's
+    context preservation.
+
+    For a streamed response, the teardown sequence is deferred to the end of
+    response iteration (exhaustion, error, or close on disconnect) rather than
+    running when :meth:`~flask.Flask.wsgi_app` returns. See
+    :func:`~flask.stream_with_context` and :doc:`/patterns/streaming`.
 
     When using the interactive debugger, the context will be restored so
     ``request`` is still accessible. Similarly, the test client can preserve the
-    context after the request ends. However, teardown functions may already have
-    closed some resources such as database connections, and will run again when
-    the restored context is popped.
+    context after the request ends. Teardown functions may already have closed
+    some resources such as database connections; the restored context keeps
+    the proxies usable but does not run the teardown callbacks again.
 
     :param app: The application this context represents.
     :param request: The request data this context represents.
@@ -335,6 +344,20 @@ class AppContext:
         """Track nested pushes of this context. Cleanup will only run once the
         original push has been popped.
         """
+
+        self._teardown_deferred: bool = False
+        """For a streamed response, teardown is submitted when the response
+        iterator reaches its terminal state rather than from ``wsgi_app``."""
+
+        self._teardown_completed: bool = False
+        """Guard so the request/app teardown callbacks are submitted once."""
+
+        self._deferred_exc: BaseException | None = None
+        """Dispatch-time error carried until a streamed response ends."""
+
+        self.stream_result: StreamLifecycleResult | None = None
+        """Terminal result of the response iteration for a streamed request,
+        set by the WSGI response iterator once iteration finishes."""
 
     @classmethod
     def from_environ(cls, app: Flask, environ: WSGIEnvironment, /) -> te.Self:
@@ -443,6 +466,83 @@ class AppContext:
             if self.url_adapter is not None:
                 self.match_request()
 
+    def defer_teardown(self, exc: BaseException | None = None) -> None:
+        """Defer the teardown sequence until the response iteration ends.
+
+        Used by :meth:`~flask.Flask.wsgi_app` for streamed responses. The
+        WSGI entry point still calls :meth:`pop` to balance the contextvar
+        token and nesting count, but with deferred teardown the callbacks are
+        submitted exactly once by the response iterator through
+        :meth:`complete_teardown`, after the generator is exhausted, raises,
+        or is closed because the client disconnected.
+
+        :param exc: The exception from dispatch, if any. It is remembered as
+            the fallback error for teardown if iteration ends successfully.
+
+        .. versionadded:: 3.2
+        """
+        self._teardown_deferred = True
+        self._deferred_exc = exc
+
+    def _run_teardown(self, exc: BaseException | None = None) -> list[BaseException]:
+        """Run the request and app teardown callbacks and signals once.
+
+        Errors raised by callbacks are collected and returned instead of being
+        raised immediately, matching the nested error groups raised by
+        :meth:`pop`. This lets the response iteration layer preserve a primary
+        stream error instead of replacing it with a teardown error.
+        """
+        if self._teardown_completed:
+            return []
+
+        self._teardown_completed = True
+        collect_errors = _CollectErrors()
+
+        if self._request is not None:
+            with collect_errors:
+                self.app.do_teardown_request(self, exc)
+
+            with collect_errors:
+                self._request.close()
+
+        with collect_errors:
+            self.app.do_teardown_appcontext(self, exc)
+
+        with collect_errors:
+            appcontext_popped.send(self.app, _async_wrapper=self.app.ensure_sync)
+
+        return collect_errors.errors
+
+    def complete_teardown(
+        self, exc: BaseException | None = None
+    ) -> list[BaseException]:
+        """Submit teardown for a streamed response's terminal state.
+
+        Activates this context in the current :mod:`contextvars` context while
+        running the callbacks, so the :data:`~flask.current_app` and
+        :data:`~flask.request` proxies resolve to this request even when
+        iteration is finalized on another thread or context, such as when an
+        abandoned generator is garbage collected. The teardown sequence is
+        idempotent. Returns any collected teardown errors.
+
+        .. versionadded:: 3.2
+        """
+        if exc is None:
+            exc = self._deferred_exc
+
+        token = _cv_app.set(self)
+
+        try:
+            return self._run_teardown(exc)
+        finally:
+            try:
+                _cv_app.reset(token)
+            except ValueError:
+                # The token belongs to a different context (cross-thread GC
+                # finalization). The value set here is discarded with that
+                # temporary context.
+                pass
+
     def pop(self, exc: BaseException | None = None) -> None:
         """Pop this context so that it is no longer the active context. Then
         call teardown functions and signals.
@@ -455,6 +555,10 @@ class AppContext:
         testing, the context may have been pushed multiple times. It will only
         trigger cleanup once it has been popped as many times as it was pushed.
         Until then, it will remain the active context.
+
+        For a streamed response, :meth:`defer_teardown` moves the single
+        teardown submission to the end of response iteration; this pop only
+        balances the push count and contextvar token.
 
         :param exc: An unhandled exception that was raised while the context was
             active. Passed to teardown functions.
@@ -483,25 +587,24 @@ class AppContext:
         if self._push_count > 0:
             return
 
-        collect_errors = _CollectErrors()
+        if self._teardown_deferred and not self._teardown_completed:
+            # The WSGI-level pop for a streamed response reaches this first.
+            # Balance the original contextvar token so the dispatch context
+            # does not keep this context current after wsgi_app returns. The
+            # response iterator re-activates it around each step and submits
+            # teardown once through complete_teardown().
+            self._deferred_exc = exc
+            _cv_app.reset(self._cv_token)
+            self._cv_token = None
+            return
 
-        if self._request is not None:
-            with collect_errors:
-                self.app.do_teardown_request(self, exc)
-
-            with collect_errors:
-                self._request.close()
-
-        with collect_errors:
-            self.app.do_teardown_appcontext(self, exc)
+        errors = self._run_teardown(exc)
 
         _cv_app.reset(self._cv_token)
         self._cv_token = None
 
-        with collect_errors:
-            appcontext_popped.send(self.app, _async_wrapper=self.app.ensure_sync)
-
-        collect_errors.raise_any("Errors during context teardown")
+        if errors:
+            raise BaseExceptionGroup("Errors during context teardown", errors)
 
     def __enter__(self) -> te.Self:
         self.push()

@@ -3,6 +3,20 @@ Version 3.2.0
 
 Unreleased
 
+-   Streaming responses now have a lifecycle separate from request dispatch.
+    For a streamed body (a generator, iterator or open file), the request and
+    app context teardown callbacks are submitted exactly once when the WSGI
+    iterator reaches its terminal state: the body is exhausted (success),
+    iteration raises (failure), or the server closes it early because the
+    client disconnected (cancellation). The context is activated around each
+    iteration and close step, so teardown callbacks and the generator can see
+    the correct ``app`` and ``request`` proxies even when finalization happens
+    on another thread. The primary iteration error is preserved when teardown
+    callbacks also raise; teardown errors are collected on the stream lifecycle
+    result and attached as notes instead of replacing the primary error. The
+    wrapped iterator is always closed once, releasing generator resources and
+    files. Ordinary short responses keep the previous eager teardown timing,
+    and the test client context preservation remains compatible.
 -   Drop support for Python 3.9 and 3.10. :pr:`5730` :pr:`6168`
 -   Remove previously deprecated code: ``__version__``. :pr:`5648`
 -   ``RequestContext`` has merged with ``AppContext``. ``RequestContext`` is now

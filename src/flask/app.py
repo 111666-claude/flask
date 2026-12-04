@@ -105,6 +105,201 @@ def add_ctx(f: F) -> F:
     return update_wrapper(wrapper, f)  # type: ignore[return-value]
 
 
+def _response_is_streaming(response: Response) -> bool:
+    """Determine whether a response body is a lazy stream whose iteration
+    outlives request dispatch.
+
+    User generators, iterators and open files are streams: request teardown is
+    deferred until the WSGI iterator is exhausted or closed so callbacks see
+    the correct context and resources are released after the body.
+
+    Finite in-memory bodies keep the historical eager teardown timing. This
+    includes error pages coerced from an exception by :meth:`make_response`,
+    whose body has already been wrapped in a Werkzeug ``ClosingIterator``.
+    """
+    body = response.response
+
+    # Werkzeug wraps encoded bodies and WSGI callables in ClosingIterator
+    # while producing the WSGI iterator. A body carrying that wrapper at this
+    # point is a finite, already-processed response rather than a user stream.
+    if type(body).__name__ == "ClosingIterator":
+        return False
+
+    # Sized bodies such as str, bytes and lists are finite; keep the historical
+    # eager teardown timing for them.
+    if isinstance(body, cabc.Sized):
+        return False
+
+    # Generators, iterators and open files are lazy streams.
+    return isinstance(body, cabc.Iterator)
+
+
+class StreamLifecycleResult:
+    """Observable terminal state of a streamed response iteration.
+
+    A ``_ResponseIterator`` exposes its ``result`` once iteration reaches a
+    terminal state, and the same object is stored as ``ctx.stream_result``.
+    ``state`` is ``"success"`` when the body was exhausted, ``"failure"`` when
+    iteration raised, or ``"cancelled"`` when the iterator was closed early
+    (a client disconnect). ``error`` is the primary exception and
+    ``teardown_errors`` collects any errors raised by teardown callbacks.
+    """
+
+    __slots__ = ("state", "error", "teardown_errors")
+
+    def __init__(
+        self,
+        state: t.Literal["success", "failure", "cancelled"],
+        error: BaseException | None = None,
+    ) -> None:
+        self.state: t.Literal["success", "failure", "cancelled"] = state
+        self.error = error
+        self.teardown_errors: list[BaseException] = []
+
+    def __repr__(self) -> str:
+        return (
+            f"<StreamLifecycleResult {self.state} "
+            f"error={self.error!r} teardown_errors={len(self.teardown_errors)}>"
+        )
+
+
+class _ResponseIterator:
+    """WSGI iterator that owns the response iteration lifecycle for a stream.
+
+    The request context lifecycle (push/pop nesting and teardown registration)
+    is separate from iterating the response body. This wrapper bridges them:
+
+    - The context is activated in the current :mod:`contextvars` context
+      around every ``__next__`` and ``close`` call, so ``request``,
+      ``current_app`` and ``g`` proxies work while the generator runs and in
+      its ``finally`` blocks, even across threads.
+    - Teardown is submitted exactly once at the terminal state: exhaustion
+      (success), an iteration exception (failure), or early close
+      (cancellation/disconnect).
+    - The primary error is preserved. Errors raised by teardown callbacks are
+      collected on the result and attached as notes to the primary error,
+      rather than replacing it.
+    - Closing propagates to the underlying iterator so generator ``finally``
+      blocks and user resources are released.
+    """
+
+    def __init__(
+        self,
+        ctx: AppContext,
+        app_iter: cabc.Iterable[bytes],
+    ) -> None:
+        self._ctx = ctx
+        self._iterator = iter(app_iter)
+        self._close = getattr(app_iter, "close", None)
+        self._finished = False
+        self._closed = False
+        self.result: StreamLifecycleResult | None = None
+        ctx.stream_result = None
+
+    def __iter__(self) -> t.Self:
+        return self
+
+    @property
+    def released(self) -> bool:
+        """True once iteration reached a terminal state and the request
+        teardown sequence was submitted exactly once."""
+        return self._finished
+
+    def __next__(self) -> bytes:
+        token = _cv_app.set(self._ctx)
+
+        try:
+            try:
+                chunk = next(self._iterator)
+            except StopIteration:
+                self._finish(None, "success")
+                raise
+            except BaseException as exc:
+                self._finish(exc, "failure")
+                raise
+
+            return chunk
+        finally:
+            _cv_app.reset(token)
+
+    def close(self) -> None:
+        # Propagate close to the underlying iterator exactly once, even if
+        # iteration already exhausted and finalized teardown. This releases
+        # files and runs generator finally blocks for bodies such as
+        # send_file, whose close method must be called explicitly.
+        if self._closed:
+            return
+
+        self._closed = True
+        close_error: BaseException | None = None
+        token = _cv_app.set(self._ctx)
+
+        try:
+            if self._close is not None:
+                try:
+                    self._close()
+                except BaseException as exc:  # noqa: BLE001
+                    close_error = exc
+        finally:
+            _cv_app.reset(token)
+
+        if not self._finished:
+            if close_error is None:
+                # The server closed the iterator before the body was exhausted,
+                # which is how a client disconnect is reported to a WSGI app.
+                self._finish(GeneratorExit(), "cancelled")
+            else:
+                # A generator's cleanup raised while closing; that is the
+                # primary error and must propagate to the caller.
+                self._finish(close_error, "failure")
+
+        if close_error is not None:
+            raise close_error
+
+    def __del__(self) -> None:
+        # Abandoned iterators may be finalized by the GC on another thread.
+        # Clean up best effort and never let finalization print an error.
+        try:
+            self.close()
+        except BaseException:  # noqa: BLE001
+            pass
+
+    def _finish(
+        self,
+        exc: BaseException | None,
+        state: t.Literal["success", "failure", "cancelled"],
+    ) -> None:
+        if self._finished:
+            return
+
+        self._finished = True
+        result = StreamLifecycleResult(state, exc)
+        self.result = result
+        self._ctx.stream_result = result
+
+        errors = self._ctx.complete_teardown(exc)
+        result.teardown_errors = errors
+
+        if errors and exc is not None:
+            detail = BaseExceptionGroup("Errors during response teardown", errors)
+
+            try:
+                exc.add_note(
+                    f"Flask teardown raised {len(errors)} error(s) while the"
+                    f" response iteration ended as {state}: {detail!r}. The"
+                    " primary error is preserved; the collected errors are"
+                    " available on the stream lifecycle result."
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+            # Do not raise: the caller must keep observing the primary error.
+            return
+
+        if errors:
+            raise BaseExceptionGroup("Errors during context teardown", errors)
+
+
 class Flask(App):
     """The flask object implements a WSGI application and acts as the central
     object.  It is passed the name of the module or package of the
@@ -1404,6 +1599,10 @@ class Flask(App):
         if headers:
             rv.headers.update(headers)
 
+        # Record whether the body is a lazy stream so wsgi_app can tie the
+        # request teardown to response iteration instead of dispatch return.
+        rv._flask_streaming = _response_is_streaming(rv)  # type: ignore[attr-defined]
+
         return rv
 
     def preprocess_request(self, ctx: AppContext) -> ft.ResponseReturnValue | None:
@@ -1662,7 +1861,18 @@ class Flask(App):
             except:
                 error = sys.exc_info()[1]
                 raise
-            return response(environ, start_response)
+            app_iter = response(environ, start_response)
+
+            if getattr(response, "_flask_streaming", False):
+                # The request context lifecycle ends with dispatch, but the
+                # response iteration lifecycle ends later when the server
+                # exhausts or closes the body. Defer the single teardown
+                # submission to the iterator's terminal state so it runs once
+                # with the correct app/request proxies, including on disconnect.
+                ctx.defer_teardown(error)
+                return _ResponseIterator(ctx, app_iter)
+
+            return app_iter
         finally:
             if "werkzeug.debug.preserve_context" in environ:
                 environ["werkzeug.debug.preserve_context"](ctx)
@@ -1674,6 +1884,10 @@ class Flask(App):
             ):
                 error = None
 
+            # For streamed responses this pop reaches the deferred branch and
+            # only balances the push token/count; the iterator submits teardown.
+            # For ordinary responses and dispatch failures this runs teardown
+            # immediately, preserving the established timing and error behavior.
             ctx.pop(error)
 
     def __call__(

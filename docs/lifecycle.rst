@@ -161,6 +161,15 @@ parts that you can use to customize its behavior.
 When executing a CLI command or plain app context without request data, the same
 order of steps is followed, omitting the steps that refer to the request.
 
+For a streamed response, the body is iterated by the WSGI server after Flask
+returns the response iterator. In that case the teardown steps above are
+submitted when iteration ends rather than when ``wsgi_app`` returns: after the
+generator is exhausted, after it raises, or after the server closes the
+iterator following a client disconnect. Teardown runs exactly once with the
+request context active, and closing the iterator releases the generator and any
+resources it holds. Ordinary short responses follow the eager ordering shown
+above. See :doc:`patterns/streaming` for details.
+
 A :class:`Blueprint` can add handlers for these events that are specific to the
 blueprint. The handlers for a blueprint will run if the blueprint
 owns the route that matches the request.
