@@ -3,6 +3,14 @@ Version 3.2.0
 
 Unreleased
 
+-   Registering a tree of nested blueprints is now atomic. The whole
+    registration plan (dotted names, merged prefixes and subdomains, URL
+    rules, endpoints and hooks) is resolved and validated before any route or
+    hook is added to the application. If any node conflicts (duplicate
+    blueprint name, endpoint reused with a different view, invalid URL rule,
+    ...), the registration is rolled back completely and the error message
+    identifies the full Blueprint chain. A failed registration can be retried
+    without leftover state.
 -   Drop support for Python 3.9 and 3.10. :pr:`5730` :pr:`6168`
 -   Remove previously deprecated code: ``__version__``. :pr:`5648`
 -   ``RequestContext`` has merged with ``AppContext``. ``RequestContext`` is now

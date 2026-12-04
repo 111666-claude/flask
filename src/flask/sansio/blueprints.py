@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import typing as t
 from collections import defaultdict
+from contextvars import ContextVar
 from functools import update_wrapper
 
 from .. import typing as ft
@@ -15,6 +16,13 @@ if t.TYPE_CHECKING:  # pragma: no cover
     from .app import App
 
 DeferredSetupFunction = t.Callable[["BlueprintSetupState"], None]
+
+#: Chain of registered local blueprint names for the registration traversal
+#: currently executing on this context.  Used to annotate errors raised deep
+#: in a nested tree with the complete Blueprint chain.
+_blueprint_registration_chain: ContextVar[tuple[str, ...]] = ContextVar(
+    "flask_blueprint_registration_chain", default=()
+)
 T_after_request = t.TypeVar("T_after_request", bound=ft.AfterRequestCallable[t.Any])
 T_before_request = t.TypeVar("T_before_request", bound=ft.BeforeRequestCallable)
 T_error_handler = t.TypeVar("T_error_handler", bound=ft.ErrorHandlerCallable)
@@ -29,6 +37,49 @@ T_url_defaults = t.TypeVar("T_url_defaults", bound=ft.URLDefaultCallable)
 T_url_value_preprocessor = t.TypeVar(
     "T_url_value_preprocessor", bound=ft.URLValuePreprocessorCallable
 )
+
+
+def _resolve_nested_options(
+    parent_url_prefix: str | None,
+    parent_subdomain: str | None,
+    blueprint: Blueprint,
+    bp_options: dict[str, t.Any],
+) -> dict[str, t.Any]:
+    """Resolve the registration options for a nested blueprint.
+
+    Merges the child's own ``url_prefix``/``subdomain`` and the values passed
+    to :meth:`Blueprint.register_blueprint` with the effective prefix and
+    subdomain of the parent setup state.  This is the single implementation
+    used by both the live registration traversal and the atomic registration
+    plan so the two can never disagree.
+    """
+    bp_options = bp_options.copy()
+    bp_url_prefix = bp_options.get("url_prefix")
+    bp_subdomain = bp_options.get("subdomain")
+
+    if bp_subdomain is None:
+        bp_subdomain = blueprint.subdomain
+
+    if parent_subdomain is not None and bp_subdomain is not None:
+        bp_options["subdomain"] = bp_subdomain + "." + parent_subdomain
+    elif bp_subdomain is not None:
+        bp_options["subdomain"] = bp_subdomain
+    elif parent_subdomain is not None:
+        bp_options["subdomain"] = parent_subdomain
+
+    if bp_url_prefix is None:
+        bp_url_prefix = blueprint.url_prefix
+
+    if parent_url_prefix is not None and bp_url_prefix is not None:
+        bp_options["url_prefix"] = (
+            parent_url_prefix.rstrip("/") + "/" + bp_url_prefix.lstrip("/")
+        )
+    elif bp_url_prefix is not None:
+        bp_options["url_prefix"] = bp_url_prefix
+    elif parent_url_prefix is not None:
+        bp_options["url_prefix"] = parent_url_prefix
+
+    return bp_options
 
 
 class BlueprintSetupState:
@@ -302,79 +353,75 @@ class Blueprint(Scaffold):
         name_prefix = options.get("name_prefix", "")
         self_name = options.get("name", self.name)
         name = f"{name_prefix}.{self_name}".lstrip(".")
+        chain = _blueprint_registration_chain.get() + (self_name,)
+        chain_token = _blueprint_registration_chain.set(chain)
 
-        if name in app.blueprints:
-            bp_desc = "this" if app.blueprints[name] is self else "a different"
-            existing_at = f" '{name}'" if self_name != name else ""
+        try:
+            if name in app.blueprints:
+                bp_desc = "this" if app.blueprints[name] is self else "a different"
+                existing_at = f" '{name}'" if self_name != name else ""
 
-            raise ValueError(
-                f"The name '{self_name}' is already registered for"
-                f" {bp_desc} blueprint{existing_at}. Use 'name=' to"
-                f" provide a unique name."
-            )
-
-        first_bp_registration = not any(bp is self for bp in app.blueprints.values())
-        first_name_registration = name not in app.blueprints
-
-        app.blueprints[name] = self
-        self._got_registered_once = True
-        state = self.make_setup_state(app, options, first_bp_registration)
-
-        if self.has_static_folder:
-            state.add_url_rule(
-                f"{self.static_url_path}/<path:filename>",
-                view_func=self.send_static_file,  # type: ignore[attr-defined]
-                endpoint="static",
-            )
-
-        # Merge blueprint data into parent.
-        if first_bp_registration or first_name_registration:
-            self._merge_blueprint_funcs(app, name)
-
-        for deferred in self.deferred_functions:
-            deferred(state)
-
-        cli_resolved_group = options.get("cli_group", self.cli_group)
-
-        if self.cli.commands:
-            if cli_resolved_group is None:
-                app.cli.commands.update(self.cli.commands)
-            elif cli_resolved_group is _sentinel:
-                self.cli.name = name
-                app.cli.add_command(self.cli)
-            else:
-                self.cli.name = cli_resolved_group
-                app.cli.add_command(self.cli)
-
-        for blueprint, bp_options in self._blueprints:
-            bp_options = bp_options.copy()
-            bp_url_prefix = bp_options.get("url_prefix")
-            bp_subdomain = bp_options.get("subdomain")
-
-            if bp_subdomain is None:
-                bp_subdomain = blueprint.subdomain
-
-            if state.subdomain is not None and bp_subdomain is not None:
-                bp_options["subdomain"] = bp_subdomain + "." + state.subdomain
-            elif bp_subdomain is not None:
-                bp_options["subdomain"] = bp_subdomain
-            elif state.subdomain is not None:
-                bp_options["subdomain"] = state.subdomain
-
-            if bp_url_prefix is None:
-                bp_url_prefix = blueprint.url_prefix
-
-            if state.url_prefix is not None and bp_url_prefix is not None:
-                bp_options["url_prefix"] = (
-                    state.url_prefix.rstrip("/") + "/" + bp_url_prefix.lstrip("/")
+                raise ValueError(
+                    f"The name '{self_name}' is already registered for"
+                    f" {bp_desc} blueprint{existing_at}. Use 'name=' to"
+                    f" provide a unique name."
                 )
-            elif bp_url_prefix is not None:
-                bp_options["url_prefix"] = bp_url_prefix
-            elif state.url_prefix is not None:
-                bp_options["url_prefix"] = state.url_prefix
 
-            bp_options["name_prefix"] = name
-            blueprint.register(app, bp_options)
+            first_bp_registration = not any(
+                bp is self for bp in app.blueprints.values()
+            )
+            first_name_registration = name not in app.blueprints
+
+            app.blueprints[name] = self
+            self._got_registered_once = True
+            state = self.make_setup_state(app, options, first_bp_registration)
+
+            if self.has_static_folder:
+                state.add_url_rule(
+                    f"{self.static_url_path}/<path:filename>",
+                    view_func=self.send_static_file,  # type: ignore[attr-defined]
+                    endpoint="static",
+                )
+
+            # Merge blueprint data into parent.
+            if first_bp_registration or first_name_registration:
+                self._merge_blueprint_funcs(app, name)
+
+            for deferred in self.deferred_functions:
+                deferred(state)
+
+            cli_resolved_group = options.get("cli_group", self.cli_group)
+
+            if self.cli.commands:
+                if cli_resolved_group is None:
+                    app.cli.commands.update(self.cli.commands)
+                elif cli_resolved_group is _sentinel:
+                    self.cli.name = name
+                    app.cli.add_command(self.cli)
+                else:
+                    self.cli.name = cli_resolved_group
+                    app.cli.add_command(self.cli)
+
+            for blueprint, bp_options in self._blueprints:
+                bp_options = _resolve_nested_options(
+                    state.url_prefix,
+                    state.subdomain,
+                    blueprint,
+                    bp_options,
+                )
+                bp_options["name_prefix"] = name
+                blueprint.register(app, bp_options)
+        except Exception as exc:
+            # The atomic registration wrapper uses this to annotate errors
+            # raised deep in a nested tree with the complete chain.
+            if not getattr(exc, "_flask_blueprint_chain", None):
+                try:
+                    exc._flask_blueprint_chain = chain  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            raise
+        finally:
+            _blueprint_registration_chain.reset(chain_token)
 
     def _merge_blueprint_funcs(self, app: App, name: str) -> None:
         def extend(

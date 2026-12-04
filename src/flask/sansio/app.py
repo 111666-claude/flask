@@ -57,6 +57,60 @@ def _make_timedelta(value: timedelta | int | None) -> timedelta | None:
     return timedelta(seconds=value)
 
 
+def _build_url_rule(
+    app: App,
+    rule: str,
+    endpoint: str,
+    view_func: ft.RouteCallable | None,
+    provide_automatic_options: bool | None,
+    options: dict[str, t.Any],
+) -> Rule:
+    """Prepare a :class:`~werkzeug.routing.Rule` for a URL registration.
+
+    This contains the method normalization and automatic ``OPTIONS`` logic
+    shared by :meth:`App.add_url_rule` and the atomic blueprint registration
+    plan validator, so plan validation constructs rules exactly like the
+    real commit would. The rule is constructed but not added to the map.
+    """
+    methods = options.pop("methods", None)
+
+    # if the methods are not given and the view_func object knows its
+    # methods we can use that instead.  If neither exists, we go with
+    # a tuple of only ``GET`` as default.
+    if methods is None:
+        methods = getattr(view_func, "methods", None) or ("GET",)
+    if isinstance(methods, str):
+        raise TypeError(
+            "Allowed methods must be a list of strings, for"
+            ' example: @app.route(..., methods=["POST"])'
+        )
+    methods = {item.upper() for item in methods}
+
+    # Methods that should always be added
+    required_methods: set[str] = set(getattr(view_func, "required_methods", ()))
+
+    if provide_automatic_options is None:
+        provide_automatic_options = getattr(
+            view_func, "provide_automatic_options", None
+        )
+
+        if provide_automatic_options is None:
+            provide_automatic_options = (
+                "OPTIONS" not in methods
+                and app.config["PROVIDE_AUTOMATIC_OPTIONS"]
+            )
+
+    if provide_automatic_options:
+        required_methods.add("OPTIONS")
+
+    # Add the required methods now.
+    methods |= required_methods
+
+    rule_obj = app.url_rule_class(rule, methods=methods, **options)
+    rule_obj.provide_automatic_options = provide_automatic_options  # type: ignore[attr-defined]
+    return rule_obj
+
+
 class App(Scaffold):
     """The flask object implements a WSGI application and acts as the central
     object.  It is passed the name of the module or package of the
@@ -593,7 +647,9 @@ class App(Scaffold):
 
         .. versionadded:: 0.7
         """
-        blueprint.register(self, options)
+        from .registration import register_blueprint_atomic
+
+        register_blueprint_atomic(self, blueprint, options)
 
     def iter_blueprints(self) -> t.ValuesView[Blueprint]:
         """Iterates over all blueprints by the order they were registered.
@@ -614,42 +670,15 @@ class App(Scaffold):
         if endpoint is None:
             endpoint = _endpoint_from_view_func(view_func)  # type: ignore
         options["endpoint"] = endpoint
-        methods = options.pop("methods", None)
 
-        # if the methods are not given and the view_func object knows its
-        # methods we can use that instead.  If neither exists, we go with
-        # a tuple of only ``GET`` as default.
-        if methods is None:
-            methods = getattr(view_func, "methods", None) or ("GET",)
-        if isinstance(methods, str):
-            raise TypeError(
-                "Allowed methods must be a list of strings, for"
-                ' example: @app.route(..., methods=["POST"])'
-            )
-        methods = {item.upper() for item in methods}
-
-        # Methods that should always be added
-        required_methods: set[str] = set(getattr(view_func, "required_methods", ()))
-
-        if provide_automatic_options is None:
-            provide_automatic_options = getattr(
-                view_func, "provide_automatic_options", None
-            )
-
-            if provide_automatic_options is None:
-                provide_automatic_options = (
-                    "OPTIONS" not in methods
-                    and self.config["PROVIDE_AUTOMATIC_OPTIONS"]
-                )
-
-        if provide_automatic_options:
-            required_methods.add("OPTIONS")
-
-        # Add the required methods now.
-        methods |= required_methods
-
-        rule_obj = self.url_rule_class(rule, methods=methods, **options)
-        rule_obj.provide_automatic_options = provide_automatic_options  # type: ignore[attr-defined]
+        rule_obj = _build_url_rule(
+            self,
+            rule,
+            endpoint,
+            view_func,
+            provide_automatic_options,
+            options,
+        )
 
         self.url_map.add(rule_obj)
         if view_func is not None:
