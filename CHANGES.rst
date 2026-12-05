@@ -3,6 +3,31 @@ Version 3.2.0
 
 Unreleased
 
+-   The default signed-cookie session now uses a versioned, tagged envelope
+    (tag ``" sv"``, envelope version ``1``) around the existing tagged JSON
+    payload. The read, migration and write steps are explicit phases in
+    :class:`~flask.sessions.SecureCookieSessionInterface` and
+    :class:`~flask.sessions.SessionCookieCodec`. Legacy unversioned cookies
+    are still read and are transparently upgraded to the tagged format on the
+    next write, so old and new cookies and clients coexist. A bad signature,
+    expired cookie, malformed payload or unknown envelope version degrades to
+    an empty session instead of raising or partially migrating; degradation
+    logs use stable reason codes and never include the secret key or the raw
+    cookie.
+-   The session cookie value is fully serialized and round-trip validated and
+    the response headers are checked before the ``Set-Cookie`` header is
+    committed; the per-request baseline state is only marked committed after
+    the header is accepted, so a serialization or commit failure cannot leave
+    the in-memory session inconsistent with the browser value. The new
+    ``SESSION_COOKIE_FORMAT`` config (``"auto"`` default, ``"tagged"`` or
+    ``"legacy"``) selects the write format per request, providing a runtime
+    rollback to the old wire format without restarting, and
+    ``SESSION_COOKIE_ENABLED`` (or an empty ``SESSION_COOKIE_NAME``) disables
+    the cookie transport so session data is never silently persisted. Flash,
+    expiry, ``permanent``/``SESSION_REFRESH_EACH_REQUEST`` behavior, special
+    tagged types, ``session_transaction`` and custom
+    :class:`~flask.sessions.SessionInterface` implementations remain
+    compatible.
 -   Drop support for Python 3.9 and 3.10. :pr:`5730` :pr:`6168`
 -   Remove previously deprecated code: ``__version__``. :pr:`5648`
 -   ``RequestContext`` has merged with ``AppContext``. ``RequestContext`` is now

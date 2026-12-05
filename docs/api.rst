@@ -105,6 +105,21 @@ implementation that Flask is using.
 .. autoclass:: SecureCookieSessionInterface
    :members:
 
+.. autoclass:: SessionCookieCodec
+   :members:
+
+.. autoclass:: SessionCookieEnvelope
+   :members:
+
+.. autoclass:: SessionCookieRead
+   :members:
+
+.. autoclass:: SessionCookieState
+   :members:
+
+.. autoclass:: SessionCookieError
+   :members:
+
 .. autoclass:: SecureCookieSession
    :members:
 

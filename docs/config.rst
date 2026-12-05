@@ -239,6 +239,48 @@ The following configuration values are used internally by Flask:
 
     Default: ``True``
 
+.. py:data:: SESSION_COOKIE_FORMAT
+
+    Select the wire format used by the default
+    :class:`~flask.sessions.SecureCookieSessionInterface` when writing the
+    session cookie.
+
+    ``"auto"`` (the default) reads both the legacy unversioned payload and the
+    versioned tagged envelope, and writes the tagged envelope. A legacy cookie
+    is therefore migrated to the new format on the next response that sets a
+    cookie, while older cookies and clients keep working during the transition.
+
+    ``"tagged"`` always writes the versioned tagged envelope (tag key ``" sv"``,
+    envelope version ``1``). The reader still accepts legacy cookies.
+
+    ``"legacy"`` writes the previous unversioned signed payload exactly as
+    before. This is the runtime rollback path: the value is resolved for each
+    request, so changing the config takes effect immediately without
+    restarting the process. The reader still accepts tagged cookies, so data
+    is not lost while rolling back.
+
+    A cookie with an unknown envelope version, a bad signature, an expired
+    signature or an unreadable payload is safely treated as an empty session
+    rather than raising or being partially migrated.
+
+    Default: ``"auto"``
+
+    .. versionadded:: 3.2
+
+.. py:data:: SESSION_COOKIE_ENABLED
+
+    Enable the signed session cookie transport. When set to ``False`` (or when
+    :data:`SESSION_COOKIE_NAME` is empty), the default session interface does
+    not read the incoming cookie and does not set a ``Set-Cookie`` header;
+    session data is only available for the duration of the request and is not
+    persisted through any other channel. This does not replace the
+    :data:`SECRET_KEY` requirement: without a secret key the context still uses
+    :class:`~flask.sessions.NullSession`.
+
+    Default: ``True``
+
+    .. versionadded:: 3.2
+
 .. py:data:: USE_X_SENDFILE
 
     When serving files, set the ``X-Sendfile`` header instead of serving the
