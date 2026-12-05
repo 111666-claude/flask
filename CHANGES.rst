@@ -3,6 +3,30 @@ Version 3.2.0
 
 Unreleased
 
+-   Add content-negotiated diagnostic error responses. Raising
+    ``flask.BusinessError`` from a view pins one immutable
+    ``flask.errors.ErrorDiagnostic`` (machine-readable category,
+    client-safe public message, and a unique ``diagnostic_id``) before
+    choosing a representation: ``application/json`` clients receive a JSON
+    envelope rendered through the application's JSON provider, and browsers
+    receive a self-contained, escaped HTML page. The same id is written to
+    the server log and returned in the body and the ``X-Diagnostic-Id``
+    header so logs and responses can be correlated. Raw internal exception
+    text is never included in the public response; chained causes are logged
+    with their traceback only. User error handlers keep full precedence. The
+    new ``ERROR_DIAGNOSTIC_RESPONSES`` config option opts in the same
+    rendering for otherwise unhandled errors; the classic Werkzeug error
+    pages remain the default.
+-   Error handling is now recursion-safe and logs each failure episode once.
+    If a registered error handler raises, Flask remembers the failing
+    callable on the request context: when the ``InternalServerError`` path
+    would select the same handler again (for example a catch-all
+    ``Exception`` handler that fails), it is not re-entered. Any handler
+    failure degrades to the built-in safe diagnostic response instead of
+    escaping the WSGI layer, and the boundary exception is logged once with
+    the shared diagnostic id. Debug and ``PROPAGATE_EXCEPTIONS`` behavior is
+    unchanged, and teardown, ``after_request`` and JSON provider behavior
+    remain compatible.
 -   Drop support for Python 3.9 and 3.10. :pr:`5730` :pr:`6168`
 -   Remove previously deprecated code: ``__version__``. :pr:`5648`
 -   ``RequestContext`` has merged with ``AppContext``. ``RequestContext`` is now

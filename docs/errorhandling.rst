@@ -509,6 +509,101 @@ some extra payload can be provided as a dictionary through the `payload`
 parameter.
 
 
+Diagnostic Error Responses
+--------------------------
+
+For services that serve both API clients and browsers, Flask provides a
+built-in, content-negotiated business error type. Raise
+:class:`~flask.errors.BusinessError` from a view (or from code called by a
+view) with a public message, an optional machine-readable ``category`` and
+HTTP ``status_code``, and optional safe ``details``:
+
+.. code-block:: python
+
+    from flask import BusinessError
+
+    @app.route("/orders/<order_id>/cancel", methods=["POST"])
+    def cancel_order(order_id):
+        order = get_order(order_id)
+
+        if order is None:
+            raise BusinessError(
+                "Order not found.",
+                category="order_not_found",
+                status_code=404,
+                details={"order_id": order_id},
+            )
+
+        if order.state != "open":
+            # A caller-supplied correlation/idempotency key is validated and
+            # reused as the diagnostic id when it is a safe token.
+            raise BusinessError(
+                "Only open orders can be cancelled.",
+                category="invalid_order_state",
+                status_code=409,
+                diagnostic_id=request.headers.get("X-Idempotency-Key"),
+            )
+
+        cancel(order)
+        return {"order_id": order_id, "state": "cancelled"}
+
+Before any response is rendered, the error is pinned once as an
+:class:`~flask.errors.ErrorDiagnostic` containing its category, public
+message and a unique ``diagnostic_id``. The representation is then chosen
+from the request's ``Accept`` header using quality values:
+
+-   ``Accept: application/json`` (including ``application/problem+json`` and
+    ``+json`` suffixes) returns a JSON envelope rendered through the
+    application's :attr:`~flask.Flask.json` provider, so a custom JSON
+    provider is used.
+-   ``Accept: text/html`` (or a browser's ``Accept`` header) returns a
+    self-contained, escaped HTML page.
+-   A missing or wildcard ``Accept`` defaults to JSON.
+
+The diagnostic id is included in the JSON body (``diagnostic_id``), the HTML
+page and the ``X-Diagnostic-Id`` response header. The same id is appended to
+the server log record for the failure, so a support ticket quoting the id
+can be correlated with the log entry. Internal details are never placed in
+the public message: chain an internal exception with
+``raise BusinessError(...) from cause`` and the cause plus its traceback are
+logged server-side only.
+
+Registering an error handler for :class:`~flask.errors.BusinessError` (or a
+base class such as ``Exception``) takes precedence over the built-in
+rendering, so existing handler code and response shapes keep working. A
+handler can also reuse the pipeline directly::
+
+    from flask.errors import classify_error
+    from flask.globals import app_ctx
+
+    @app.errorhandler(ValueError)
+    def handle_value_error(error):
+        diagnostic = classify_error(error)
+        ctx = app_ctx._get_current_object()
+        return app.render_error_diagnostic(ctx, diagnostic)
+
+To use the same negotiated diagnostic rendering for *all* otherwise
+unhandled errors (instead of the classic Werkzeug error pages), set the
+``ERROR_DIAGNOSTIC_RESPONSES`` config key to ``True``. User-registered
+``500``/``InternalServerError`` handlers still run first.
+
+Recursion-Safe Handler Failures
+```````````````````````````````
+
+If a registered error handler itself raises, Flask contains the failure
+instead of letting the handler recursively re-enter itself through the
+``500`` lookup. The failing handler callable is remembered for the request;
+when the ``InternalServerError`` path would select that same callable again
+(for example a catch-all ``@app.errorhandler(Exception)`` whose handler
+raises), it is skipped and the built-in safe diagnostic response is
+returned. Any other handler failure is logged once with the shared
+diagnostic id and likewise degrades to the safe response. The boundary
+exception is logged exactly once per failure episode. In debug mode or when
+``PROPAGATE_EXCEPTIONS`` is set, exceptions continue to propagate so the
+interactive debugger behaves as before. Teardown callbacks,
+``after_request`` functions and the JSON provider are unaffected.
+
+
 Logging
 -------
 

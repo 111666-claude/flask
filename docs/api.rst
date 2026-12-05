@@ -260,6 +260,29 @@ HTML ``<script>`` tags.
 .. automodule:: flask.json.tag
 
 
+Error Diagnostics
+-----------------
+
+.. autoclass:: flask.errors.BusinessError
+    :members:
+
+.. autoclass:: flask.errors.ErrorDiagnostic
+    :members:
+
+.. autofunction:: flask.errors.negotiate_error_representation
+
+.. autofunction:: flask.errors.classify_error
+
+.. autofunction:: flask.errors.pin_diagnostic
+
+.. autofunction:: flask.errors.new_diagnostic_id
+
+.. data:: flask.errors.DIAGNOSTIC_ID_HEADER
+
+    The response header (``X-Diagnostic-Id``) carrying the pinned
+    diagnostic id.
+
+
 Template Rendering
 ------------------
 

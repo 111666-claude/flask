@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections.abc as cabc
 import inspect
+import json
 import os
 import sys
 import typing as t
@@ -30,6 +31,12 @@ from werkzeug.wrappers import Response as BaseResponse
 from . import cli
 from . import typing as ft
 from .ctx import AppContext
+from .errors import BusinessError
+from .errors import DIAGNOSTIC_ID_HEADER
+from .errors import ErrorDiagnostic
+from .errors import pin_diagnostic
+from .errors import select_error_representation
+from .errors import stamp_diagnostic_id
 from .globals import _cv_app
 from .globals import app_ctx
 from .globals import g
@@ -232,6 +239,12 @@ class Flask(App):
         "TEMPLATES_AUTO_RELOAD": None,
         "MAX_COOKIE_SIZE": 4093,
         "PROVIDE_AUTOMATIC_OPTIONS": True,
+        # When True, the built-in rendering of otherwise unhandled errors uses
+        # the content-negotiated diagnostic response (JSON/HTML with a
+        # diagnostic id) instead of the classic Werkzeug error page. Business
+        # errors (``flask.BusinessError``) always use it. User error handlers
+        # always take precedence.
+        "ERROR_DIAGNOSTIC_RESPONSES": False,
     }
 
     #: The class that is used for request objects.  See :class:`~flask.Request`
@@ -875,7 +888,7 @@ class Flask(App):
         handler = self._find_error_handler(e, ctx.request.blueprints)
         if handler is None:
             return e
-        return self.ensure_sync(handler)(e)  # type: ignore[no-any-return]
+        return self._call_error_handler(ctx, handler, e)
 
     def handle_user_exception(
         self, ctx: AppContext, e: Exception
@@ -909,9 +922,154 @@ class Flask(App):
         handler = self._find_error_handler(e, ctx.request.blueprints)
 
         if handler is None:
+            if isinstance(e, BusinessError):
+                return self.handle_business_error(ctx, e)
             raise
 
-        return self.ensure_sync(handler)(e)  # type: ignore[no-any-return]
+        return self._call_error_handler(ctx, handler, e)
+
+    def _call_error_handler(
+        self,
+        ctx: AppContext,
+        handler: ft.ErrorHandlerCallable,
+        e: Exception,
+    ) -> ft.ResponseReturnValue:
+        """Invoke a registered error handler, recording it if it fails.
+
+        The failing handler is remembered on the context so that the
+        ``InternalServerError`` path in :meth:`handle_exception` can detect
+        the same callable and degrade to the safe built-in response instead
+        of re-entering a recursively failing handler.
+        """
+        try:
+            return self.ensure_sync(handler)(e)  # type: ignore[no-any-return]
+        except Exception:
+            ctx._failed_error_handler = handler
+            raise
+
+    def _pin_error_diagnostic(
+        self, ctx: AppContext, e: BaseException
+    ) -> ErrorDiagnostic:
+        """Pin the category, public message and diagnostic id once per request.
+
+        The first classification wins and is reused by the log line, the
+        fallback response and any wrapped 500 error in the same failure
+        episode.
+        """
+        diagnostic = ctx._error_diagnostic
+        if diagnostic is None:
+            diagnostic = pin_diagnostic(e)
+            ctx._error_diagnostic = diagnostic
+            stamp_diagnostic_id(e, diagnostic.diagnostic_id)
+        return diagnostic
+
+    def render_error_diagnostic(
+        self,
+        ctx: AppContext,
+        diagnostic: ErrorDiagnostic,
+        *,
+        representation: t.Literal["json", "html"] | None = None,
+    ) -> Response:
+        """Render a pinned :class:`~flask.errors.ErrorDiagnostic`.
+
+        The representation is selected from the request ``Accept`` header when
+        *representation* is not given. JSON is serialized through the
+        application's :attr:`json <Flask.json>` provider so custom providers
+        keep working; the HTML page is a self-contained, escaped built-in
+        page. Both carry the diagnostic id in the body (JSON) / page (HTML)
+        and the ``X-Diagnostic-Id`` header.
+
+        This method never raises for rendering failures: a broken JSON
+        provider or HTML renderer falls back to a minimal safe response.
+        """
+        request = ctx.request
+
+        if representation is None:
+            representation = select_error_representation(request)
+
+        if representation == "json":
+            try:
+                response = t.cast(Response, self.json.response(diagnostic.to_payload()))
+            except Exception:
+                # The configured JSON provider itself failed. Emit a minimal
+                # safe JSON document with the correlation id rather than
+                # letting the rendering failure escape.
+                body = json.dumps(
+                    {
+                        "category": diagnostic.category,
+                        "message": diagnostic.message,
+                        "diagnostic_id": diagnostic.diagnostic_id,
+                        "status_code": diagnostic.status_code,
+                    },
+                    ensure_ascii=False,
+                )
+                response = self.response_class(body, mimetype="application/json")
+        else:
+            try:
+                body = diagnostic.to_html()
+            except Exception:
+                body = diagnostic.to_plain_text()
+                response = self.response_class(body, mimetype="text/plain")
+                response.status_code = diagnostic.status_code
+                response.headers[DIAGNOSTIC_ID_HEADER] = diagnostic.diagnostic_id
+                response.vary.add("Accept")
+                return response
+
+            response = self.response_class(body, mimetype="text/html")
+
+        response.status_code = diagnostic.status_code
+        response.headers[DIAGNOSTIC_ID_HEADER] = diagnostic.diagnostic_id
+        response.vary.add("Accept")
+        return response
+
+    def _finalize_error_diagnostic(
+        self,
+        ctx: AppContext,
+        diagnostic: ErrorDiagnostic,
+        *,
+        representation: t.Literal["json", "html"] | None = None,
+    ) -> Response:
+        """Render a diagnostic and run the error-mode finalization hooks."""
+        response = self.render_error_diagnostic(
+            ctx, diagnostic, representation=representation
+        )
+        return self.finalize_request(ctx, response, from_error_handler=True)
+
+    def handle_business_error(self, ctx: AppContext, e: BusinessError) -> Response:
+        """Default handling for a :class:`~flask.errors.BusinessError`.
+
+        The diagnostic is pinned once, the failure is logged with its
+        correlation id (the internal cause and traceback stay in the server
+        log only), and the response is content-negotiated between JSON and
+        HTML. Registered error handlers for the exception take precedence and
+        never reach this method.
+        """
+        diagnostic = self._pin_error_diagnostic(ctx, e)
+
+        cause = e.__cause__ if e.__cause__ is not None else e.__context__
+        if cause is not None and not isinstance(cause, BusinessError):
+            # Chain the internal failure into the log record with its
+            # traceback; the public response only contains the pinned,
+            # client-safe message and diagnostic id.
+            self.logger.error(
+                "Business error %s on %s %s [diagnostic_id=%s]",
+                diagnostic.category,
+                ctx.request.method,
+                ctx.request.path,
+                diagnostic.diagnostic_id,
+                exc_info=(type(cause), cause, cause.__traceback__),
+            )
+        else:
+            self.logger.warning(
+                "Business error %s on %s %s [diagnostic_id=%s]: %s",
+                diagnostic.category,
+                ctx.request.method,
+                ctx.request.path,
+                diagnostic.diagnostic_id,
+                diagnostic.message,
+            )
+
+        return self._finalize_error_diagnostic(ctx, diagnostic)
 
     def handle_exception(self, ctx: AppContext, e: Exception) -> Response:
         """Handle an exception that did not have an error handler
@@ -933,6 +1091,14 @@ class Flask(App):
         .. versionchanged:: 3.2
             Takes ``ctx: AppContext`` as the first parameter. The old signature
             is deprecated and will not be supported in Flask 4.0.
+
+        .. versionchanged:: 3.2
+            A failure raised by an error handler is contained: if the handler
+            that just failed is the same callable selected for the
+            ``InternalServerError``, it is not re-entered. Any handler failure
+            degrades to the built-in safe diagnostic response instead of
+            escaping the WSGI layer, and each failure episode is logged once
+            with a stable ``diagnostic_id``.
 
         .. versionchanged:: 1.1.0
             Always passes the ``InternalServerError`` instance to the
@@ -960,13 +1126,48 @@ class Flask(App):
 
             raise e
 
+        # Pin the category/public message/diagnostic id once for this failure
+        # episode, so the log line and every response representation share it.
+        diagnostic = self._pin_error_diagnostic(ctx, e)
         self.log_exception(ctx, exc_info)
+
         server_error: InternalServerError | ft.ResponseReturnValue
         server_error = InternalServerError(original_exception=e)
         handler = self._find_error_handler(server_error, ctx.request.blueprints)
 
+        # The handler that already failed earlier in this request is likely
+        # the same callable the 500 lookup selects again (for example a
+        # catch-all ``Exception`` handler). Re-invoking it would recursively
+        # call the broken handler; skip it and use the safe built-in response.
+        failed_handler = ctx._failed_error_handler
+        if (
+            handler is not None
+            and failed_handler is not None
+            and handler is failed_handler
+        ):
+            return self._finalize_error_diagnostic(ctx, diagnostic)
+
         if handler is not None:
-            server_error = self.ensure_sync(handler)(server_error)
+            try:
+                server_error = self._call_error_handler(ctx, handler, server_error)
+            except Exception:
+                # The 500 handler itself failed. Contain it: log this distinct
+                # handler failure once with the shared diagnostic id and return
+                # the built-in safe response. No further handler runs and this
+                # method is not re-entered.
+                self.logger.error(
+                    "Error handler %r failed while handling %s %s "
+                    "[diagnostic_id=%s]; using the built-in safe error response.",
+                    getattr(handler, "__name__", repr(handler)),
+                    ctx.request.method,
+                    ctx.request.path,
+                    diagnostic.diagnostic_id,
+                    exc_info=True,
+                )
+                return self._finalize_error_diagnostic(ctx, diagnostic)
+
+        if self.config["ERROR_DIAGNOSTIC_RESPONSES"]:
+            return self._finalize_error_diagnostic(ctx, diagnostic)
 
         return self.finalize_request(ctx, server_error, from_error_handler=True)
 
@@ -980,14 +1181,28 @@ class Flask(App):
         The default implementation logs the exception as error on the
         :attr:`logger`.
 
+        When a diagnostic has been pinned for the request, its
+        ``diagnostic_id`` is appended to the log message so server logs can be
+        correlated with the client response.
+
         .. versionchanged:: 3.2
             Takes ``ctx: AppContext`` as the first parameter. The old signature
             is deprecated and will not be supported in Flask 4.0.
 
+        .. versionchanged:: 3.2
+            Appends the pinned ``diagnostic_id`` to the log message.
+
         .. versionadded:: 0.8
         """
+        diagnostic = ctx._error_diagnostic
+        correlation = (
+            f" [diagnostic_id={diagnostic.diagnostic_id}]"
+            if diagnostic is not None
+            else ""
+        )
         self.logger.error(
-            f"Exception on {ctx.request.path} [{ctx.request.method}]", exc_info=exc_info
+            f"Exception on {ctx.request.path} [{ctx.request.method}]{correlation}",
+            exc_info=exc_info,
         )
 
     def dispatch_request(self, ctx: AppContext) -> ft.ResponseReturnValue:

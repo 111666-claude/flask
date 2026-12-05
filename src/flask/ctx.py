@@ -19,6 +19,7 @@ if t.TYPE_CHECKING:
     from _typeshed.wsgi import WSGIEnvironment
 
     from .app import Flask
+    from .errors import ErrorDiagnostic
     from .sessions import SessionMixin
     from .wrappers import Request
 
@@ -321,6 +322,15 @@ class AppContext:
         self._session: SessionMixin | None = session
         self._flashes: list[tuple[str, str]] | None = None
         self._after_request_functions: list[ft.AfterRequestCallable[t.Any]] = []
+
+        # Error-handling containment state for this request. The pinned
+        # diagnostic is created once per failure episode and reused across the
+        # original exception, the wrapped 500 error and any handler failure.
+        self._error_diagnostic: ErrorDiagnostic | None = None
+        # The registered error handler whose invocation raised during this
+        # request, so the 500 path can skip the same callable instead of
+        # re-entering a broken handler recursively.
+        self._failed_error_handler: t.Callable[..., t.Any] | None = None
 
         try:
             self.url_adapter = app.create_url_adapter(self._request)
