@@ -2,6 +2,9 @@ from . import json as json
 from .app import Flask as Flask
 from .blueprints import Blueprint as Blueprint
 from .config import Config as Config
+from .config import is_sensitive_config_key as is_sensitive_config_key
+from .config import mask_config as mask_config
+from .config import mask_secret as mask_secret
 from .ctx import after_this_request as after_this_request
 from .ctx import copy_current_request_context as copy_current_request_context
 from .ctx import has_app_context as has_app_context

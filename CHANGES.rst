@@ -3,6 +3,21 @@ Version 3.2.0
 
 Unreleased
 
+-   The CLI now supports loading a group of configuration files with the
+    repeatable ``--config`` / ``--config-file`` / ``-c`` option (accepted
+    before or after the ``run`` command). The whole group is parsed and
+    validated into a staging configuration before the application factory is
+    called; the merged values are committed to the app config in a single
+    update after the app is created. If any source file or the factory fails,
+    no app is cached and no partial configuration is committed, so the same
+    command can be retried after correcting the sources. Later config files
+    take precedence over earlier ones, and same-named environment variables
+    override file values (JSON-coerced). Config files are added to the
+    reloader's watched files. Sensitive configuration keys (``SECRET_KEY``,
+    passwords, tokens, API keys, ...) are masked by
+    :func:`flask.config.mask_config` and in ``Config.__repr__``, and the new
+    ``flask config`` / ``flask config show`` command prints the resolved
+    configuration with secrets masked unless ``--no-mask`` is used.
 -   Drop support for Python 3.9 and 3.10. :pr:`5730` :pr:`6168`
 -   Remove previously deprecated code: ``__version__``. :pr:`5648`
 -   ``RequestContext`` has merged with ``AppContext``. ``RequestContext`` is now

@@ -136,6 +136,7 @@ module = [
     "dotenv.*",
     "cryptography.*",
     "importlib_metadata",
+    "yaml.*",
 ]
 ignore_missing_imports = true
 

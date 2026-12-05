@@ -182,6 +182,48 @@ production, you should call :func:`~cli.load_dotenv` manually.
 .. _python-dotenv: https://github.com/theskumar/python-dotenv#readme
 
 
+Configuration Files
+------------------
+
+In addition to dotenv files, the ``flask`` command can load one or more
+configuration files with the repeatable ``--config`` option (also available
+as ``--config-file`` and ``-c``). It can be passed before or after the
+command::
+
+    $ flask --app myapp --config config/base.py --config config/prod.py run
+    $ flask --app myapp run --config config/prod.py
+
+Files are loaded in the order given, so a later file overrides an earlier
+one. Python (``.py``) files are loaded like
+:meth:`~flask.Config.from_pyfile`, and JSON (``.json``) and TOML (``.toml``)
+files are supported as well. A configuration key whose name matches a
+secret pattern (``SECRET_KEY``, ``PASSWORD``, ``TOKEN``, ``API_KEY``, ...)
+is masked when the configuration is displayed.
+
+The whole group is parsed and validated into a staging configuration before
+the application factory is called. The merged values are committed to the
+application's config in one update after the application is created. If any
+file cannot be parsed or the factory raises, the command fails without
+leaving a partially configured application; with the development reloader,
+a failed reload keeps the error visible and the process keeps watching so
+that saving a corrected file recovers the server. Configuration files are
+also watched by the reloader, so editing one triggers a reload.
+
+A same-named environment variable overrides a value from a configuration
+file (values are parsed as JSON when possible, otherwise kept as strings).
+The precedence from low to high is: Flask defaults, earlier ``--config``
+files, later ``--config`` files, and same-named environment variables. The
+dotenv files handled by ``--env-file`` are loaded into the environment first
+and therefore participate in the environment override layer.
+
+Use the ``flask config`` command to inspect the resolved configuration.
+Secret values are masked by default; pass ``--no-mask`` to show them, or
+``--format json`` for machine-readable output::
+
+    $ flask --app myapp --config config/prod.py config show
+    $ flask --app myapp config --format json
+
+
 Setting Command Options
 ~~~~~~~~~~~~~~~~~~~~~~~
 

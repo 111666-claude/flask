@@ -4,6 +4,7 @@ import ast
 import collections.abc as cabc
 import importlib.metadata
 import inspect
+import json
 import os
 import platform
 import re
@@ -20,6 +21,12 @@ from werkzeug import run_simple
 from werkzeug.serving import is_running_from_reloader
 from werkzeug.utils import import_string
 
+from .config import apply_env_overrides as apply_env_overrides
+from .config import ConfigError as ConfigError
+from .config import is_sensitive_config_key as is_sensitive_config_key
+from .config import load_config_group
+from .config import mask_config
+from .config import mask_secret as mask_secret
 from .globals import current_app
 from .helpers import get_debug_flag
 from .helpers import get_load_dotenv
@@ -298,6 +305,11 @@ class ScriptInfo:
     :class:`FlaskGroup` but you can also manually create it and pass it
     onwards as click object.
 
+    .. versionchanged:: 3.2
+        Added the ``config_files`` parameter. The whole group of config
+        files is parsed and validated before the app is created and committed
+        in a single update once the app exists.
+
     .. versionchanged:: 3.1
         Added the ``load_dotenv_defaults`` parameter and attribute.
     """
@@ -308,6 +320,7 @@ class ScriptInfo:
         create_app: t.Callable[..., Flask] | None = None,
         set_debug_flag: bool = True,
         load_dotenv_defaults: bool = True,
+        config_files: cabc.Sequence[str | os.PathLike[str]] | None = None,
     ) -> None:
         #: Optionally the import path for the Flask application.
         self.app_import_path = app_import_path
@@ -328,15 +341,38 @@ class ScriptInfo:
         .. versionadded:: 3.1
         """
 
+        #: Configuration files loaded as one atomic group when
+        #: :meth:`load_app` runs. Later files take precedence over earlier
+        #: ones; same-named environment variables override file values.
+        self.config_files: list[str] = [
+            os.fspath(path) for path in (config_files or ())
+        ]
+
         self._loaded_app: Flask | None = None
 
     def load_app(self) -> Flask:
         """Loads the Flask app (if not yet loaded) and returns it.  Calling
         this multiple times will just result in the already loaded app to
         be returned.
+
+        The configured group of config files is fully parsed and validated
+        before the application is created. If any source or the application
+        factory fails, no app is cached and no partial configuration is
+        committed, so a later call (for example after correcting a config
+        file) starts from the same state.
         """
         if self._loaded_app is not None:
             return self._loaded_app
+
+        # Stage the complete configuration group first. This parses every
+        # file (and applies environment overrides) into a throwaway config;
+        # a failure here must not touch an app that does not exist yet.
+        staged_config = (
+            load_config_group(self.config_files, env_overrides=True)
+            if self.config_files
+            else None
+        )
+
         app: Flask | None = None
         if self.create_app is not None:
             app = self.create_app()
@@ -363,11 +399,19 @@ class ScriptInfo:
                 " current directory."
             )
 
+        # Commit the validated group exactly once, after the app exists but
+        # before debug flags or the server are started.
+        if staged_config is not None:
+            app.config.update(staged_config)
+
         if self.set_debug_flag:
             # Update the app's debug flag through the descriptor so that
             # other values repopulate as well.
             app.debug = get_debug_flag()
 
+        # Publish the app only after every step succeeded. A failed attempt
+        # leaves ``_loaded_app`` unset (or the previous good app untouched
+        # for callers that manage reloads themselves).
         self._loaded_app = app
         return app
 
@@ -528,6 +572,49 @@ _env_file_option = click.Option(
 )
 
 
+def _set_config_files(
+    ctx: click.Context, param: click.Parameter, value: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Collect the repeatable ``--config`` files on the ScriptInfo.
+
+    The same option object is shared by the top-level group and the ``run``
+    command so the flag may be passed either before or after the command.
+    Each occurrence extends the list instead of replacing it, preserving
+    command-line order as precedence (later files win).
+    """
+    info = ctx.ensure_object(ScriptInfo)
+    files = [os.fspath(item) for item in value]
+
+    if files:
+        info.config_files = [*(info.config_files or []), *files]
+
+    return value
+
+
+#: Repeatable configuration-file option. Declared with several flag aliases so
+#: ``--config``, ``--config-file``, ``-c``, and ``-C`` all work. The
+#: destination is explicit so automatic ``FLASK_*`` environment lookup uses
+#: ``FLASK_CONFIG_FILES`` rather than the widely used ``FLASK_CONFIG`` name,
+#: which application factories may read themselves.
+_config_option = click.Option(
+    ["-c", "-C", "--config", "--config-file", "config_files"],
+    type=click.Path(exists=True, dir_okay=False),
+    multiple=True,
+    expose_value=False,
+    callback=_set_config_files,
+    envvar="FLASK_CONFIG_FILES",
+    help=(
+        "Load configuration values from this file. May be repeated; files are"
+        " applied in order, with later files taking precedence. Python"
+        " (``.py``), JSON (``.json``), and TOML (``.toml``) files are"
+        " supported. The whole group is parsed and validated before the"
+        " application is created, and same-named environment variables"
+        " override file values. Sensitive keys are masked in ``flask config``"
+        " output and config representations."
+    ),
+)
+
+
 class FlaskGroup(AppGroup):
     """Special subclass of the :class:`AppGroup` group that supports
     loading more commands from the configured Flask app.  Normally a
@@ -544,6 +631,12 @@ class FlaskGroup(AppGroup):
         files to set environment variables. Will also change the working
         directory to the directory containing the first file found.
     :param set_debug_flag: Set the app's debug flag.
+    :param config_files: Configuration files loaded as one atomic group by
+        default for every invocation, equivalent to repeating ``--config``.
+
+    .. versionchanged:: 3.2
+        Added the ``--config``/``--config-file`` option and atomic loading
+        of the complete configuration group.
 
     .. versionchanged:: 3.1
         ``-e path`` takes precedence over default ``.env`` and ``.flaskenv`` files.
@@ -567,6 +660,7 @@ class FlaskGroup(AppGroup):
         add_version_option: bool = True,
         load_dotenv: bool = True,
         set_debug_flag: bool = True,
+        config_files: cabc.Sequence[str | os.PathLike[str]] | None = None,
         **extra: t.Any,
     ) -> None:
         params: list[click.Parameter] = list(extra.pop("params", None) or ())
@@ -574,7 +668,7 @@ class FlaskGroup(AppGroup):
         # callback. This allows users to make a custom group callback
         # without losing the behavior. --env-file must come first so
         # that it is eagerly evaluated before --app.
-        params.extend((_env_file_option, _app_option, _debug_option))
+        params.extend((_env_file_option, _app_option, _debug_option, _config_option))
 
         if add_version_option:
             params.append(version_option)
@@ -589,11 +683,13 @@ class FlaskGroup(AppGroup):
         self.create_app = create_app
         self.load_dotenv = load_dotenv
         self.set_debug_flag = set_debug_flag
+        self.config_files: list[str] = [os.fspath(p) for p in (config_files or ())]
 
         if add_default_commands:
             self.add_command(run_command)
             self.add_command(shell_command)
             self.add_command(routes_command)
+            self.add_command(config_command)
 
         self._loaded_plugin_commands = False
 
@@ -671,6 +767,7 @@ class FlaskGroup(AppGroup):
                 create_app=self.create_app,
                 set_debug_flag=self.set_debug_flag,
                 load_dotenv_defaults=self.load_dotenv,
+                config_files=self.config_files,
             )
 
         return super().make_context(info_name, args, parent=parent, **extra)
@@ -979,6 +1076,20 @@ def run_command(
 
     show_server_banner(debug, info.app_import_path)
 
+    # Make every config source part of the reload watch set so that editing
+    # a config file (including JSON/TOML files or paths outside the import
+    # path) triggers a reload just like application code. User-supplied
+    # ``--extra-files`` keep their precedence and duplicates are removed.
+    watched_extra_files = list(extra_files or ())
+    watched_paths = {os.path.abspath(path) for path in watched_extra_files}
+
+    for config_file in info.config_files:
+        config_path = os.path.abspath(config_file)
+
+        if config_path not in watched_paths:
+            watched_extra_files.append(config_file)
+            watched_paths.add(config_path)
+
     run_simple(
         host,
         port,
@@ -987,12 +1098,16 @@ def run_command(
         use_debugger=debugger,
         threaded=with_threads,
         ssl_context=cert,
-        extra_files=extra_files,
+        extra_files=watched_extra_files,
         exclude_patterns=exclude_patterns,
     )
 
 
 run_command.params.insert(0, _debug_option)
+# Allow ``flask run --config FILE`` as well as ``flask --config FILE run``.
+# The same option instance is already part of the top-level group; the
+# callback stores the files on the shared ScriptInfo either way.
+run_command.params.insert(0, _config_option)
 
 
 @click.command("shell", short_help="Run a shell in the app context.")
@@ -1104,6 +1219,80 @@ def routes_command(sort: str, all_methods: bool) -> None:
 
     for row in rows:
         click.echo(template.format(*row))
+
+
+def _render_config(
+    config: cabc.Mapping[str, t.Any], *, mask_secrets: bool, output_format: str
+) -> None:
+    """Render the resolved configuration deterministically.
+
+    Sensitive values are masked by default so that configuration output,
+    which may be captured in logs or bug reports, never exposes secrets.
+    """
+    data: cabc.Mapping[str, t.Any] = (
+        mask_config(config) if mask_secrets else dict(config)
+    )
+
+    if output_format == "json":
+        click.echo(
+            json.dumps(data, indent=2, sort_keys=True, default=str, ensure_ascii=False)
+        )
+        return
+
+    for key in sorted(data):
+        click.echo(f"{key} = {data[key]!r}")
+
+
+@click.group("config", cls=AppGroup, invoke_without_command=True)
+@click.option(
+    "--mask/--no-mask",
+    default=True,
+    help="Mask values of keys such as SECRET_KEY, passwords, and tokens.",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(("text", "json")),
+    default="text",
+    help="Output format.",
+)
+@with_appcontext
+def config_command(mask: bool, output_format: str) -> None:
+    """Show the resolved configuration.
+
+    Run ``flask config show`` for the same output explicitly. Sensitive
+    configuration values are masked unless ``--no-mask`` is passed.
+    """
+    ctx = click.get_current_context()
+
+    # When a subcommand such as ``show`` is invoked, the subcommand renders
+    # the output; the group callback only handles bare ``flask config``.
+    if ctx.invoked_subcommand is not None:
+        return
+
+    _render_config(current_app.config, mask_secrets=mask, output_format=output_format)
+
+
+@click.command("show")
+@click.option(
+    "--mask/--no-mask",
+    default=True,
+    help="Mask values of keys such as SECRET_KEY, passwords, and tokens.",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(("text", "json")),
+    default="text",
+    help="Output format.",
+)
+@with_appcontext
+def config_show_command(mask: bool, output_format: str) -> None:
+    """Show the resolved configuration, with secrets masked by default."""
+    _render_config(current_app.config, mask_secrets=mask, output_format=output_format)
+
+
+config_command.add_command(config_show_command, "show")
 
 
 cli = FlaskGroup(

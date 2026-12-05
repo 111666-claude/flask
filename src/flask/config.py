@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import collections.abc as cabc
 import errno
 import json
 import os
+import re
 import types
 import typing as t
 
@@ -15,6 +17,192 @@ if t.TYPE_CHECKING:
 
 
 T = t.TypeVar("T")
+
+#: Replacement used when a sensitive configuration value is masked.
+DEFAULT_SECRET_MASK = "***"
+
+#: Matches configuration keys that conventionally hold secrets. The match is
+#: case-insensitive and accepts the common ``_`` separators as well as the
+#: word boundaries around the sensitive token so that unrelated keys such as
+#: ``TOKENIZER`` are not treated as secrets.
+SENSITIVE_CONFIG_KEY_RE = re.compile(
+    r"(?:^|_)"
+    r"(?:"
+    r"SECRET(?:_KEY|_FALLBACKS)?|"
+    r"PASSWORDS?|PASSWD|PWD|"
+    r"TOKENS?|"
+    r"API[_\-]?KEYS?|"
+    r"ACCESS[_\-]?KEYS?|"
+    r"PRIVATE[_\-]?KEYS?|"
+    r"ENCRYPTION[_\-]?KEYS?|"
+    r"SIGNING[_\-]?KEYS?|"
+    r"CREDENTIALS?"
+    r")"
+    r"(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+class ConfigError(RuntimeError):
+    """Raised when a group of configuration sources cannot be parsed or
+    validated as a whole.
+
+    Individual file errors (for example :class:`SyntaxError` or
+    :class:`OSError`) are left to propagate with their original type so that
+    existing error handling is unchanged.
+    """
+
+
+def is_sensitive_config_key(key: str) -> bool:
+    """Return ``True`` if ``key`` names a value that should be masked in
+    output such as logs, command output, or :meth:`Config.__repr__`.
+    """
+    return bool(isinstance(key, str) and SENSITIVE_CONFIG_KEY_RE.search(key))
+
+
+def mask_secret(value: t.Any, mask: str = DEFAULT_SECRET_MASK) -> t.Any:
+    """Redact a secret value.
+
+    Mappings and sequences are masked recursively so that secrets nested
+    inside configuration structures are redacted as well. Any other value is
+    replaced by ``mask``. The result is deterministic for a given input.
+    """
+    if isinstance(value, cabc.Mapping):
+        return mask_config(value, mask=mask)
+
+    if isinstance(value, (list, tuple, set, frozenset)):
+        masked = [mask_secret(item, mask=mask) for item in value]
+
+        if isinstance(value, tuple):
+            return tuple(masked)
+
+        if isinstance(value, (set, frozenset)):
+            return type(value)(masked)
+
+        return masked
+
+    return mask
+
+
+def mask_config(
+    config: cabc.Mapping[str, t.Any], mask: str = DEFAULT_SECRET_MASK
+) -> dict[str, t.Any]:
+    """Return a copy of ``config`` with sensitive keys redacted.
+
+    Keys recognized by :func:`is_sensitive_config_key` have their entire value
+    replaced by ``mask``. Non-sensitive mappings and sequences are traversed
+    recursively. The original configuration is not modified.
+    """
+    masked: dict[str, t.Any] = {}
+
+    for key, value in config.items():
+        if is_sensitive_config_key(key):
+            # Keep an unset value visible as None; only redact actual data.
+            masked[key] = mask if value is not None else value
+        elif isinstance(value, cabc.Mapping):
+            masked[key] = mask_config(value, mask=mask)
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            masked[key] = mask_secret(value, mask=mask)
+        else:
+            masked[key] = value
+
+    return masked
+
+
+def coerce_env_value(value: str) -> t.Any:
+    """Convert an environment variable string like
+    :meth:`Config.from_prefixed_env` does: try JSON, otherwise keep the string.
+    """
+    try:
+        return json.loads(value)
+    except Exception:
+        return value
+
+
+def apply_env_overrides(
+    config: cabc.MutableMapping[str, t.Any],
+) -> cabc.MutableMapping[str, t.Any]:
+    """Override resolved configuration keys with same-named environment
+    variables.
+
+    Only keys already present in ``config`` are considered, so the environment
+    cannot introduce new configuration keys through this layer. Values are
+    JSON-decoded when possible and otherwise left as strings. The mapping is
+    updated in place and returned.
+    """
+    for key in list(config):
+        if key in os.environ:
+            config[key] = coerce_env_value(os.environ[key])
+
+    return config
+
+
+def _load_config_file_into(
+    config: Config, filename: str | os.PathLike[str], *, silent: bool = False
+) -> bool:
+    """Load one configuration file into ``config`` using a loader chosen by
+    its extension. Python files use :meth:`Config.from_pyfile`, JSON and
+    TOML use :meth:`Config.from_file`, and YAML is supported when PyYAML is
+    installed. Unknown extensions are treated as Python config files, matching
+    :meth:`Config.from_pyfile`.
+    """
+    suffix = os.path.splitext(os.fspath(filename))[1].lower()
+
+    if suffix == ".json":
+        return config.from_file(filename, load=json.load, silent=silent)
+
+    if suffix == ".toml":
+        import tomllib
+
+        return config.from_file(filename, load=tomllib.load, silent=silent, text=False)
+
+    if suffix in {".yaml", ".yml"}:
+        try:
+            import yaml
+        except ImportError:
+            raise ConfigError(
+                f"Loading YAML configuration file {filename!r} requires the"
+                " PyYAML package."
+            ) from None
+
+        return config.from_file(filename, load=yaml.safe_load, silent=silent)
+
+    return config.from_pyfile(filename, silent=silent)
+
+
+def load_config_group(
+    filenames: cabc.Sequence[str | os.PathLike[str]],
+    *,
+    root_path: str | os.PathLike[str] | None = None,
+    env_overrides: bool = False,
+    silent: bool = False,
+) -> Config:
+    """Parse and validate an entire group of configuration files into a fresh
+    staging :class:`Config`.
+
+    Every file is parsed before the merged configuration is returned. If any
+    file cannot be read or parsed, the exception from that file propagates and
+    the staging object is discarded; no live application configuration has
+    been touched. Later files take precedence over earlier ones.
+
+    :param filenames: Configuration files in precedence order (lowest first).
+        Relative paths are resolved against ``root_path`` or the current
+        working directory.
+    :param root_path: Base path for relative filenames.
+    :param env_overrides: Apply same-named environment variables on top of the
+        merged file values.
+    :param silent: Ignore missing files instead of raising, matching the
+        ``silent`` parameter of the individual loaders.
+    """
+    staging = Config(os.fspath(root_path) if root_path is not None else os.getcwd())
+
+    for filename in filenames:
+        _load_config_file_into(staging, filename, silent=silent)
+
+    if env_overrides:
+        apply_env_overrides(staging)
+
+    return staging
 
 
 class ConfigAttribute(t.Generic[T]):
@@ -320,6 +508,38 @@ class Config(dict):  # type: ignore[type-arg]
                 self[key] = value
         return True
 
+    def from_group(
+        self,
+        filenames: cabc.Sequence[str | os.PathLike[str]],
+        *,
+        silent: bool = False,
+        env_overrides: bool = False,
+    ) -> bool:
+        """Load a group of configuration files as one atomic update.
+
+        All files are parsed into a staging configuration first. Only when
+        every file has been parsed successfully is the merged result committed
+        to this config with a single :meth:`update`. If any file fails, this
+        config is left unchanged and the original exception propagates. Later
+        files take precedence over earlier ones.
+
+        :param filenames: Configuration files in precedence order (lowest
+            first). Relative paths are resolved against :attr:`root_path`.
+        :param silent: Ignore missing files instead of raising.
+        :param env_overrides: Apply same-named environment variables on top
+            of the merged file values.
+
+        .. versionadded:: 3.2
+        """
+        staging = load_config_group(
+            filenames,
+            root_path=self.root_path,
+            env_overrides=env_overrides,
+            silent=silent,
+        )
+        self.update(staging)
+        return True
+
     def get_namespace(
         self, namespace: str, lowercase: bool = True, trim_namespace: bool = True
     ) -> dict[str, t.Any]:
@@ -364,4 +584,6 @@ class Config(dict):  # type: ignore[type-arg]
         return rv
 
     def __repr__(self) -> str:
-        return f"<{type(self).__name__} {dict.__repr__(self)}>"
+        # Never render secret values literally, even when a config is logged
+        # or included in an error message.
+        return f"<{type(self).__name__} {dict.__repr__(mask_config(self))}>"
